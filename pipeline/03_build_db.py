@@ -402,10 +402,20 @@ def main():
 
     df = clean_df(df)
 
-    # Duplikate entfernen (gleiche EP + Kapitel + Titel)
-    before = len(df)
-    df = df.drop_duplicates(subset=["einzelplan", "kapitel", "titel"])
-    print(f"  {before - len(df)} Duplikate entfernt → {len(df)} Haushaltsstellen")
+    # Keine Duplikate stillschweigend entfernen (Fix 11.12.2026).
+    # Früher: drop_duplicates(EP, Kapitel, Titel). Das hat Fehllesungen des
+    # Parsers verdeckt und bei falscher Kapitelzuordnung echte Titel gelöscht.
+    # Eine Haushaltsstelle ist durch EP + Kapitel + Titel + FKZ eindeutig;
+    # tritt ein Schlüssel doppelt auf, ist das ein Parserfehler → Abbruch.
+    schluessel = ["einzelplan", "kapitel", "titel", "fkz"]
+    doppelt = df[df.duplicated(subset=schluessel, keep=False)]
+    if len(doppelt):
+        print(f"\n✗ {len(doppelt)} Zeilen mit doppeltem Schlüssel {schluessel}:")
+        print(doppelt[schluessel + ["titel_name", "ansatz_2026", "seite_pdf"]]
+              .head(30).to_string(index=False))
+        print("Parser prüfen (02_parse.py), DB wird nicht gebaut.")
+        raise SystemExit(1)
+    print(f"  {len(df)} Haushaltsstellen, keine doppelten Schlüssel")
 
     print(f"\nBaue Datenbank: {DB_PATH}")
     build_db(df)

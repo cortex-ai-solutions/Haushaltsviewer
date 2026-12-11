@@ -19,8 +19,8 @@ Hosted auf GitHub Pages · Daten: [Thüringer Finanzministerium](https://finanze
 
 ```bash
 # 1. Repository klonen
-git clone https://github.com/DEIN-NAME/thuringen-haushalt.git
-cd thuringen-haushalt
+git clone https://github.com/cortex-ai-solutions/Haushaltsviewer.git
+cd Haushaltsviewer
 
 # 2. Python-Umgebung
 python -m venv .venv
@@ -110,7 +110,7 @@ thuringen-haushalt/
 │   ├── 01_download.py        # PDFs von finanzen.thueringen.de laden
 │   ├── 02_parse.py           # Tabellenextraktion (pdfplumber)
 │   ├── 03_build_db.py        # SQLite-Datenbank aufbauen
-│   └── 04_validate.py        # Plausibilitätsprüfung
+│   └── 04_validate.py        # Exakter Abgleich: Gesamtplan, §1 ThürHhG, Summenzeilen (bricht bei Abweichung ab)
 ├── data/                     # Generierte Daten (nicht im Git)
 │   ├── pdfs/                 # Heruntergeladene PDFs
 │   ├── haushalt.db           # SQLite-Datenbank

@@ -36,6 +36,104 @@ def check(label: str, ok: bool, detail: str = ""):
     return ok
 
 
+AUSGABEN_HGR = ("4", "5", "6", "7", "8", "9")
+TOLERANZ_EUR = 1.0   # exakter Abgleich, nur Rundung auf ganze Euro
+
+# §1 ThürHhG 2026/2027: Gesamtbetrag des Haushaltsplans (Ausgaben = Einnahmen)
+PARAGRAPH1 = {"2026": 14_807_535_300, "2027": 15_135_886_100}
+
+SUMMEN_CSV = Path(__file__).parent.parent / "data" / "summenzeilen_raw.csv"
+
+
+def abgleich_gesamtplan(cur, is_pilot: bool) -> bool:
+    """Einnahmen/Ausgaben 2026/2027 je EP exakt gegen den Gesamtplan."""
+    if not cur.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='gesamtplan_referenz'").fetchone()[0]:
+        return check("Gesamtplan-Referenz vorhanden", False, "zuerst 02c_parse_gesamtplan.py")
+    ref = {r[0]: r[1:] for r in cur.execute(
+        "SELECT einzelplan, einnahmen_2026, ausgaben_2026, einnahmen_2027, ausgaben_2027 FROM gesamtplan_referenz")}
+    eps = [r[0] for r in cur.execute("SELECT DISTINCT einzelplan FROM haushaltsstellen ORDER BY 1")]
+    hgr = ",".join(f"'{h}'" for h in AUSGABEN_HGR)
+
+    print(f"\nAbgleich je Einzelplan gegen den Gesamtplan (Toleranz {TOLERANZ_EUR:.0f} €):")
+    print(f"  {'EP':<4} {'Ausgaben 2026':>16} {'Abw. €':>14}  Einn./Ausg. 2026/2027")
+    ok_alle = True
+    for ep in eps:
+        if ep not in ref:
+            ok_alle = check(f"EP {ep} im Gesamtplan", False) and ok_alle
+            continue
+        ist = cur.execute(f"""
+            SELECT SUM(CASE WHEN hauptgruppe NOT IN ({hgr}) THEN ansatz_2026 ELSE 0 END),
+                   SUM(CASE WHEN hauptgruppe IN ({hgr})     THEN ansatz_2026 ELSE 0 END),
+                   SUM(CASE WHEN hauptgruppe NOT IN ({hgr}) THEN ansatz_2027 ELSE 0 END),
+                   SUM(CASE WHEN hauptgruppe IN ({hgr})     THEN ansatz_2027 ELSE 0 END)
+            FROM haushaltsstellen WHERE einzelplan = ?""", (ep,)).fetchone()
+        abw = [(i or 0) - (s or 0) for i, s in zip(ist, ref[ep])]
+        ok = all(abs(a) < TOLERANZ_EUR for a in abw)
+        print(f"  {'✓' if ok else '✗'} {ep:<4} {(ist[1] or 0):>16,.0f} {abw[1]:>14,.0f}  "
+              + " / ".join("ok" if abs(a) < TOLERANZ_EUR else f"{a:+,.0f}" for a in abw))
+        ok_alle = ok_alle and ok
+    if not is_pilot:
+        fehlend = sorted(set(ref) - set(eps))
+        if fehlend:
+            ok_alle = check("Alle EPs des Gesamtplans geparst", False, f"fehlen: {fehlend}") and ok_alle
+    return check("Alle Einzelpläne stimmen exakt mit dem Gesamtplan überein", ok_alle)
+
+
+def abgleich_paragraph1(cur, is_pilot: bool) -> bool:
+    """Summe aller Ausgaben gegen den Gesamtbetrag in §1 ThürHhG."""
+    if is_pilot:
+        return True
+    hgr = ",".join(f"'{h}'" for h in AUSGABEN_HGR)
+    ok_alle = True
+    for jahr, soll in PARAGRAPH1.items():
+        ist = cur.execute(
+            f"SELECT SUM(ansatz_{jahr}) FROM haushaltsstellen WHERE hauptgruppe IN ({hgr})").fetchone()[0] or 0
+        ok_alle = check(f"Gesamtausgaben {jahr} = §1 ThürHhG", abs(ist - soll) < TOLERANZ_EUR,
+                        f"{ist:,.0f} € vs. {soll:,.0f} €") and ok_alle
+    return ok_alle
+
+
+def abgleich_summenzeilen(cur) -> bool:
+    """Je Kapitel × Hauptgruppe gegen die Zeile "Summe HGr. N" im Einzelplan.
+
+    Die Summenzeilen enthalten die Titel der Titelgruppen. Nicht jede Gruppe hat
+    eine Summenzeile im PDF; diese sind nur über den Gesamtplan-Abgleich je EP
+    abgesichert (Anzahl wird ausgewiesen).
+    """
+    if not SUMMEN_CSV.exists():
+        return check("Summenzeilen vorhanden", False, f"{SUMMEN_CSV.name} fehlt, zuerst 02_parse.py")
+    import pandas as pd
+    soll = pd.read_csv(SUMMEN_CSV, dtype={"einzelplan": str, "kapitel": str, "hauptgruppe": str})
+    soll = soll.groupby(["kapitel", "hauptgruppe"])[["ansatz_2026", "ansatz_2027"]].sum()
+    ist = pd.DataFrame(cur.execute(
+        "SELECT kapitel, hauptgruppe, SUM(ansatz_2026), SUM(ansatz_2027) "
+        "FROM haushaltsstellen GROUP BY kapitel, hauptgruppe").fetchall(),
+        columns=["kapitel", "hauptgruppe", "ansatz_2026", "ansatz_2027"]
+    ).set_index(["kapitel", "hauptgruppe"]).fillna(0)
+
+    vergleich = ist.join(soll, rsuffix="_soll", how="inner").fillna(0)
+    abw = vergleich[
+        ((vergleich.ansatz_2026 - vergleich.ansatz_2026_soll).abs() >= TOLERANZ_EUR)
+        | ((vergleich.ansatz_2027 - vergleich.ansatz_2027_soll).abs() >= TOLERANZ_EUR)
+    ]
+    # Summenzeilen ohne geparste Titel sind nur ein Fehler, wenn sie Geld enthalten.
+    # (z. B. leere Kapitel 0206–0208 mit "Summe HGr. N: 0 0 0" → unerheblich)
+    nur_soll = soll.index.difference(ist.index)
+    nur_soll = [i for i in nur_soll
+                if abs(soll.loc[i, "ansatz_2026"]) >= TOLERANZ_EUR
+                or abs(soll.loc[i, "ansatz_2027"]) >= TOLERANZ_EUR]
+    print(f"\nAbgleich je Kapitel × Hauptgruppe gegen die Summenzeilen der Einzelpläne:")
+    print(f"  {len(vergleich)} von {len(ist)} Gruppen haben eine Summenzeile, "
+          f"{len(ist) - len(vergleich)} nur über den Gesamtplan abgesichert")
+    for (kap, h), r in abw.head(20).iterrows():
+        print(f"  ✗ Kap {kap} HGr {h}: 2026 {r.ansatz_2026:,.0f} vs. {r.ansatz_2026_soll:,.0f} | "
+              f"2027 {r.ansatz_2027:,.0f} vs. {r.ansatz_2027_soll:,.0f}")
+    for kap, h in nur_soll[:20]:
+        print(f"  ✗ Kap {kap} HGr {h}: Summenzeile vorhanden, aber keine Titel geparst")
+    return check("Alle Summenzeilen exakt getroffen", abw.empty and len(nur_soll) == 0,
+                 f"{len(abw)} Abweichungen, {len(nur_soll)} Gruppen ohne Titel")
+
+
 def main():
     if not DB_PATH.exists():
         print(f"Datenbank nicht gefunden: {DB_PATH}")
@@ -128,72 +226,16 @@ def main():
     for hgr, name, mio in rows:
         print(f"  HGr {hgr} – {name:<40}  {mio:>10.1f} Mio. EUR")
 
-    # 8. Kreuzvalidierung gegen Gesamtplan-Referenz
-    gp_vorhanden = cur.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='gesamtplan_referenz'"
-    ).fetchone()[0]
-    gp_rows = cur.execute(
-        "SELECT COUNT(*) FROM gesamtplan_referenz"
-    ).fetchone()[0] if gp_vorhanden else 0
-
-    if gp_rows > 0:
-        print(f"\nKreuzvalidierung gegen Gesamtplan-Referenz ({gp_rows} EPs):")
-        print(f"  {'EP':<4}  {'Bezeichnung':<45}  {'EP-Parser Mio.':<16}  {'Gesamtplan Mio.':<16}  {'Abw.%'}")
-        print(f"  {'-'*4}  {'-'*45}  {'-'*16}  {'-'*16}  {'-'*6}")
-
-        kreuz_rows = cur.execute("""
-            SELECT
-                g.einzelplan,
-                g.bezeichnung,
-                COALESCE(h.ep_ausgaben, 0) AS ep_summe,
-                COALESCE(g.ausgaben_2026, 0) AS gp_ausgaben
-            FROM gesamtplan_referenz g
-            LEFT JOIN (
-                SELECT einzelplan,
-                       -- Nur Ausgaben (HGr 4-9), keine Einnahmen (HGr 0-3)
-                       SUM(CASE WHEN hauptgruppe IN ('4','5','6','7','8','9')
-                                THEN ansatz_2026 ELSE 0 END) AS ep_ausgaben
-                FROM haushaltsstellen
-                GROUP BY einzelplan
-            ) h ON h.einzelplan = g.einzelplan
-            ORDER BY g.einzelplan
-        """).fetchall()
-
-        kreuz_ok = True
-        for ep, bez, ep_summe, gp_aus in kreuz_rows:
-            if gp_aus == 0:
-                continue
-            bez_short = (bez or ep)[:44]
-            abw_pct = (ep_summe - gp_aus) / gp_aus * 100 if gp_aus else float("nan")
-            # Toleranz: ±5% (Parsingfehler erlaubt, Grundsumme muss stimmen)
-            within = abs(abw_pct) <= 5.0
-            status = "✓" if within else "!"
-            print(f"  {status} {ep:<4}  {bez_short:<45}  "
-                  f"{ep_summe/1e6:>12.1f} M  "
-                  f"{gp_aus/1e6:>12.1f} M  "
-                  f"{abw_pct:>+6.1f}%")
-            if not within and ep_summe > 0:
-                kreuz_ok = False
-
-        # Nur kritische Abweichungen (>40% bei EPs > 1 Mrd. EUR) als echten Fehler werten.
-        # Kleinere Abweichungen sind bei PDF-Regex-Parsing normal (Multi-Line-Einträge fehlen).
-        # Der Gesamtplan-Tab im Dashboard zeigt die offiziellen Referenzwerte.
-        kritisch = any(
-            abs((ep_s - gp_a) / gp_a * 100) > 40 and gp_a > 1_000_000_000 and ep_s > 0
-            for _, _, ep_s, gp_a in kreuz_rows if gp_a > 0
-        )
-        if kreuz_ok:
-            print("\n  ✓ Alle EPs innerhalb ±5% Toleranz zum Gesamtplan.")
-        elif kritisch:
-            print("\n  ✗ Kritische Abweichungen (>40% bei großen EPs) – Parser prüfen!")
-            alle_ok = False
-        else:
-            print("\n  ! Abweichungen >5% vorhanden (typisch für PDF-Regex-Parser).")
-            print("    Offizielle Referenz ist im Gesamtplan-Tab des Dashboards sichtbar.")
-    else:
-        print("\nHinweis: Keine Gesamtplan-Referenz – Kreuzvalidierung übersprungen.")
-        print("  Tipp: python pipeline/02c_parse_gesamtplan.py")
-
+    # 8. Exakter Abgleich gegen amtliche Summen (seit 11.12.2026, vorher ±5 %).
+    # Gesamtplan, §1 ThürHhG und die Summenzeilen der Einzelpläne sind
+    # unabhängige Angaben desselben Haushalts. Unsere Daten müssen sie auf den
+    # Euro treffen, sonst wird nicht veröffentlicht.
+    ok = abgleich_gesamtplan(cur, is_pilot)
+    alle_ok = alle_ok and ok
+    ok = abgleich_paragraph1(cur, is_pilot)
+    alle_ok = alle_ok and ok
+    ok = abgleich_summenzeilen(cur)
+    alle_ok = alle_ok and ok
     con.close()
 
     print(f"\n{'='*50}")

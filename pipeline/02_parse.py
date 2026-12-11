@@ -10,6 +10,7 @@ Ausführen:
   python pipeline/02_parse.py                  # alle heruntergeladenen PDFs
 
 Ergebnis: data/haushaltsstellen_raw.csv
+          data/summenzeilen_raw.csv  (Summe je Kapitel × Hauptgruppe, für 04_validate.py)
 """
 
 import argparse
@@ -27,6 +28,7 @@ sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="repla
 DATA_DIR   = Path(__file__).parent.parent / "data"
 PDF_DIR    = DATA_DIR / "pdfs"
 OUTPUT_CSV = DATA_DIR / "haushaltsstellen_raw.csv"
+SUMMEN_CSV = DATA_DIR / "summenzeilen_raw.csv"   # "Summe HGr. N" je Kapitel (Prüfreferenz)
 
 # ── Haushaltssystematik ────────────────────────────────────────────────────────
 HAUPTGRUPPEN = {
@@ -69,21 +71,27 @@ RE_KAPITEL_HEADER = re.compile(
     re.MULTILINE
 )
 
+# Kapitelzeile im Seitenkopf: "01 04 Landesbeauftragter für den Datenschutz …"
+RE_KAPITEL_KOPFZEILE = re.compile(r'^(\d{2})\s+(\d{2})\s+([A-ZÄÖÜ].{2,})$')
+
 # Zeile mit Ist-2024-Wert (folgt auf Titelzeile): ". 11.581" oder "11.581"
 RE_IST_ZEILE = re.compile(
     r'^[\s\.]*(\d{1,3}(?:\.\d{3})*)\s*[\.\s]*$'
 )
 
-# Nur reine Stellenplan-Erläuterungsseiten überspringen (enthalten keine Haushaltsstellen).
-# HINWEIS: "Verpflichtungsermächtigung.*fällig" (DOTALL) und
-# "Haushaltsbelastungen nach Jahren" wurden entfernt – sie skippten Seiten
-# mit HGr 7/8-Baumaßnahmen, weil VE-Tabellen auf denselben Seiten stehen.
-# Zeilen aus VE-Tabellen werden durch parse_titel_line (kein 3+2-Ziffern-Prefix)
-# und SKIP_LINE_PATTERNS natürlich herausgefiltert.
-SKIP_PATTERNS = [
-    re.compile(r'Erläuterungen zu den Änderungen im Stellenplan'),
-    re.compile(r'Erläuterungen zu den Änderungen in der Stellenübersicht'),
-]
+# Seiten werden NICHT mehr ganz übersprungen (Fix 11.12.2026).
+# Früher wurden Seiten mit "Erläuterungen zu den Änderungen im Stellenplan/
+# in der Stellenübersicht" verworfen. Auf genau diesen Seiten stehen aber auch
+# Personal- und Sachtitel (HGr 4/5), z. B. EP 06: 16 Titel = 57,5 Mio. EUR.
+# Fehllesungen auf solchen Seiten verhindert jetzt parse_titel_line selbst:
+# Eine Haushaltsstelle braucht Titel (3+2) UND Funktionskennziffer (3).
+
+# Summenzeile je Kapitel und Hauptgruppe, Referenz für 04_validate.py:
+#   "Summe HGr. 4: 31.007.700 23.657.200 24.551.600"  (Ansatz 2025 / 2026 / 2027)
+# Sie enthält die Titel aus Titelgruppen (Zeile "Aus Titelgruppen" darüber).
+RE_SUMME_HGR = re.compile(
+    r'^Summe HGr\.\s*(\d)\s*:?\s+(-?[\d\.]+|-)\s+(-?[\d\.]+|-)\s+(-?[\d\.]+|-)\s*$'
+)
 
 # Zeilenmuster die keine Haushaltsstellen sind
 SKIP_LINE_PATTERNS = [
@@ -112,8 +120,8 @@ def clean_zahl(s: str | None) -> float | None:
 
 
 def is_betrag_token(token: str) -> bool:
-    """Prüft ob ein Token ein Geldbetrag sein könnte (z.B. '64.800', '0', '-')."""
-    return bool(re.match(r'^\d{1,3}(?:\.\d{3})*$|^0$|^-$', token))
+    """Prüft ob ein Token ein Geldbetrag sein könnte (z.B. '64.800', '-210.000.000', '0', '-')."""
+    return bool(re.match(r'^-?\d{1,3}(?:\.\d{3})*$|^0$|^-$', token))
 
 
 def parse_titel_line(line: str) -> dict | None:
@@ -141,12 +149,16 @@ def parse_titel_line(line: str) -> dict | None:
     titel_nr = tokens[0] + tokens[1]   # z.B. "51801"
     hauptgruppe = tokens[0][0]          # erste Stelle: 4=Personal, 5=Sachmittel ...
 
-    # Token 2: optionale FKZ (3 Ziffern)
-    fkz = None
-    body_start = 2
-    if len(tokens) > 4 and re.match(r'^\d{3}$', tokens[2]):
-        fkz = tokens[2]
-        body_start = 3
+    # Token 2: Funktionskennziffer (3 Ziffern) – Pflicht.
+    # Jede echte Haushaltsstelle im Thüringer Plan hat eine FKZ. Zeilen ohne FKZ
+    # waren ausnahmslos Fehllesungen (Prüfung 11.12.2026: 33 Zeilen, 188 Mio. EUR),
+    # v. a. Fälligkeitspläne von Verpflichtungsermächtigungen auf Folgeseiten
+    # ("682 75 2036 bis zu 105.994.500"), "428 01 Summe 15" (Stellenzahlen)
+    # oder Querverweise in Erläuterungen ("119 42 und 119 51 und der Mehreinnahmen").
+    if not re.match(r'^\d{3}$', tokens[2]):
+        return None
+    fkz = tokens[2]
+    body_start = 3
 
     # Body: Bezeichnung + Beträge
     body_tokens = [t for t in tokens[body_start:] if t != "."]
@@ -184,7 +196,7 @@ def parse_titel_line(line: str) -> dict | None:
 
     return {
         "titel":            titel_nr,
-        "fkz":              fkz or "",
+        "fkz":              fkz,
         "titel_name":       bezeichnung,
         "hauptgruppe":      hauptgruppe,
         "hauptgruppe_name": HAUPTGRUPPEN.get(hauptgruppe, ""),
@@ -197,6 +209,15 @@ def parse_titel_line(line: str) -> dict | None:
 
 def extract_kapitel(page_text: str, ep: str) -> tuple[str, str]:
     """Extrahiert Kapitelnummer und -name aus dem Seitentext."""
+    # Seitenkopf: "- 32 -" / "01 Thüringer Landtag" / "01 04 Landesbeauftragter für …".
+    # Zuerst die Kopfzeilen direkt prüfen (EP muss passen, Name beliebig lang).
+    # Grund (Fix 11.12.2026): RE_KAPITEL_HEADER erlaubt nur 60 Zeichen Name;
+    # bei längeren Kapitelnamen blieb das vorige Kapitel stehen, Titel und
+    # Summenzeilen landeten im falschen Kapitel (EP-Summen stimmten trotzdem).
+    for line in page_text.splitlines()[:6]:
+        m = RE_KAPITEL_KOPFZEILE.match(line.strip())
+        if m and m.group(1) == ep:
+            return ep + m.group(2), m.group(3).strip()
     for m in RE_KAPITEL_HEADER.finditer(page_text):
         kap_nr = m.group(1)
         kap_name = m.group(2).strip()
@@ -207,9 +228,8 @@ def extract_kapitel(page_text: str, ep: str) -> tuple[str, str]:
     return "", ""
 
 
-def should_skip_page(text: str) -> bool:
-    """Seiten mit reinen Erläuterungen überspringen."""
-    return any(p.search(text) for p in SKIP_PATTERNS)
+# Summenzeilen "Summe HGr. N" je EP/Kapitel, gesammelt von parse_pdf()
+SUMMENZEILEN: list[dict] = []
 
 
 def should_skip_line(line: str) -> bool:
@@ -224,7 +244,7 @@ def parse_pdf(pdf_path: Path, einzelplan_nr: str, debug: bool = False) -> list[d
     current_kapitel = ""
     current_kapitel_name = ""
     prev_record = None
-    seiten_geskippt = 0
+    n_summen = 0
 
     print(f"\n  Verarbeite {pdf_path.name} ({ministerium}) ...")
 
@@ -233,12 +253,6 @@ def parse_pdf(pdf_path: Path, einzelplan_nr: str, debug: bool = False) -> list[d
 
         for page_num, page in enumerate(pdf.pages, start=1):
             text = page.extract_text() or ""
-
-            # Seite überspringen?
-            if should_skip_page(text):
-                seiten_geskippt += 1
-                prev_record = None  # Ist-Wert-Tracking zurücksetzen
-                continue
 
             # Kapitel aus Seitenkopf
             kap, kap_name = extract_kapitel(text, einzelplan_nr)
@@ -250,6 +264,21 @@ def parse_pdf(pdf_path: Path, einzelplan_nr: str, debug: bool = False) -> list[d
 
             for line in lines:
                 stripped = line.strip()
+
+                # Summenzeile je Hauptgruppe als Prüfreferenz merken
+                m_summe = RE_SUMME_HGR.match(stripped)
+                if m_summe:
+                    SUMMENZEILEN.append({
+                        "einzelplan":  einzelplan_nr,
+                        "kapitel":     current_kapitel,
+                        "hauptgruppe": m_summe.group(1),
+                        "ansatz_2025": clean_zahl(m_summe.group(2)),
+                        "ansatz_2026": clean_zahl(m_summe.group(3)),
+                        "ansatz_2027": clean_zahl(m_summe.group(4)),
+                        "seite_pdf":   page_num,
+                    })
+                    n_summen += 1
+
                 if not stripped or should_skip_line(stripped):
                     prev_record = None
                     continue
@@ -290,7 +319,7 @@ def parse_pdf(pdf_path: Path, einzelplan_nr: str, debug: bool = False) -> list[d
 
     print(
         f"  -> {len(records)} Haushaltsstellen  |  "
-        f"{seiten_geskippt} Seiten übersprungen"
+        f"{n_summen} Summenzeilen (HGr) als Prüfreferenz"
     )
     return records
 
@@ -368,6 +397,7 @@ def main():
 
     df = pd.DataFrame(all_records)
     df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    pd.DataFrame(SUMMENZEILEN).to_csv(SUMMEN_CSV, index=False, encoding="utf-8-sig")
 
     print(f"\n{'='*50}")
     print(f"Gesamt: {len(df)} Haushaltsstellen")
