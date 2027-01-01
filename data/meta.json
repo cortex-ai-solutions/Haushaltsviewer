@@ -1,11 +1,11 @@
 {
-  "stand": "2026-06-02",
+  "stand": "2026-12-11",
   "haushaltsjahr": "2026/2027",
   "bundesland": "Thüringen",
   "quelle": "https://finanzen.thueringen.de",
-  "haushaltsstellen": 6256,
+  "haushaltsstellen": 6775,
   "einzelplaene": 15,
-  "kapitel": 127,
+  "kapitel": 155,
   "summe_2026_eur": 14807535300.0,
   "summe_2027_eur": 15135886100.0
 }

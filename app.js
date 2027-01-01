@@ -241,6 +241,7 @@ let _treemapJahr = "2026";
 
 async function renderTreemap(jahr = _treemapJahr) {
   _treemapJahr = jahr;
+  renderSankey(jahr).catch(() => {});
   const container = document.getElementById("treemap-container");
 
   // Treemap-eigene Jahr-Buttons aktualisieren
@@ -276,12 +277,15 @@ async function renderTreemap(jahr = _treemapJahr) {
     let remaining = [...items];
     let { x, y, w, h } = rect;
     while (remaining.length) {
-      const horiz = w >= h;
+      const horiz  = w >= h;
+      // remSum statt total: jeder Streifen bekommt seinen korrekten Anteil
+      // an der verbleibenden Fläche → kein weißer Leerraum mehr
+      const remSum = remaining.reduce((s, it) => s + it.val, 0);
       let row = [], rowSum = 0, best = Infinity;
       for (let i = 0; i < remaining.length; i++) {
         row.push(remaining[i]);
         rowSum += remaining[i].val;
-        const len = horiz ? w * rowSum / total : h * rowSum / total;
+        const len = horiz ? w * rowSum / remSum : h * rowSum / remSum;
         const ratio = row.reduce((wst, it) => {
           const side = (horiz ? h : w) * it.val / rowSum;
           return Math.max(wst, Math.max(len / side, side / len));
@@ -289,7 +293,7 @@ async function renderTreemap(jahr = _treemapJahr) {
         if (ratio > best && row.length > 1) { row.pop(); rowSum -= remaining[i].val; break; }
         best = ratio;
       }
-      const len = horiz ? w * rowSum / total : h * rowSum / total;
+      const len = horiz ? w * rowSum / remSum : h * rowSum / remSum;
       let cur = horiz ? y : x;
       row.forEach(it => {
         const side = (horiz ? h : w) * it.val / rowSum;
@@ -322,31 +326,174 @@ async function renderTreemap(jahr = _treemapJahr) {
   const cells = squarify(items, { x: 0, y: 0, w: W, h: H });
 
   container.innerHTML = "";
+  const legendItems = [];   // EPs die zu klein für lesbare Beschriftung sind
+
   cells.forEach(c => {
-    // Mindestgröße für Darstellung: 8×8 px
-    if (c.w < 8 || c.h < 8) return;
+    // Zellen unter 3 px komplett überspringen (echte Pixel-Artefakte)
+    if (c.w < 3 || c.h < 3) { legendItems.push(c); return; }
 
     const div = document.createElement("div");
     div.className = "treemap-cell";
-    // Math.round verhindert Sub-Pixel-Risse zwischen Zellen
     div.style.cssText =
       `left:${Math.round(c.x)}px;top:${Math.round(c.y)}px;` +
       `width:${Math.round(c.w)}px;height:${Math.round(c.h)}px;` +
       `background:${c.color}`;
 
-    // Kurzname aus EP_KURZ-Tabelle, Fallback auf letztes Wort des vollen Namens
     const label = EP_KURZ[c.ep] || c.name.split(" ").pop();
 
-    // Text nur anzeigen wenn Zelle groß genug
-    const showText = c.w > 60 && c.h > 32;
-    div.innerHTML = showText
-      ? `<div class="cell-name">${label}</div><div class="cell-value">${fmtEUR(c.val)}</div>`
-      : "";
+    // 4 Label-Stufen je nach Zellgröße
+    let inner = "";
+    if (c.w > 68 && c.h > 34) {
+      // Stufe 1: voller Name + Wert
+      inner = `<div class="cell-name">${label}</div><div class="cell-value">${fmtEUR(c.val)}</div>`;
+    } else if (c.w > 40 && c.h > 20) {
+      // Stufe 2: Name + kompakter Wert
+      inner = `<div class="cell-name" style="font-size:.72rem;line-height:1.15">${label}</div>
+               <div class="cell-value" style="font-size:.64rem">${fmtEUR(c.val, 0)}</div>`;
+    } else if (c.w > 22 && c.h > 13) {
+      // Stufe 3: nur Name, kleine Schrift
+      inner = `<div class="cell-name" style="font-size:.62rem;line-height:1;white-space:nowrap;
+                    overflow:hidden;padding:2px 3px">${label}</div>`;
+    } else {
+      // Stufe 4: kein Text → Legende
+      legendItems.push(c);
+    }
+    div.innerHTML = inner;
     div.title = `${c.name}: ${fmtEURFull(c.val)}`;
 
     div.addEventListener("click", () => renderEpDetail(c.ep, c.name, jahr));
     container.appendChild(div);
   });
+
+  // Kompakte Legende für EPs die zu klein zum Beschriften sind
+  const legendEl = el("treemap-legend");
+  if (legendEl) {
+    legendEl.innerHTML = "";
+    if (legendItems.length) {
+      legendEl.style.cssText =
+        "display:flex;flex-wrap:wrap;gap:5px 14px;margin-top:5px;padding:3px 0;font-size:.72rem;color:var(--gray-600)";
+      legendItems.forEach(c => {
+        const span = document.createElement("span");
+        span.style.cssText = "display:flex;align-items:center;gap:4px;cursor:pointer";
+        span.innerHTML =
+          `<span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${c.color};flex-shrink:0"></span>` +
+          `${EP_KURZ[c.ep] || c.name.split(" ").pop()}` +
+          `<span style="color:var(--gray-400)">${fmtEUR(c.val, 0)}</span>`;
+        span.title = `${c.name}: ${fmtEURFull(c.val)}`;
+        span.addEventListener("click", () => renderEpDetail(c.ep, c.name, jahr));
+        legendEl.appendChild(span);
+      });
+    }
+  }
+}
+
+// ── Sankey: Mittelherkunft → Mittelverwendung ─────────────────────────────────
+async function renderSankey(jahr = _treemapJahr) {
+  const wrap = el("sankey-container");
+  if (!wrap) return;
+
+  const col = `ansatz_${jahr}`;
+  const hgrData = await query(`
+    SELECT hauptgruppe, SUM(${col}) AS summe
+    FROM haus.haushaltsstellen
+    GROUP BY hauptgruppe
+  `).catch(() => []);
+
+  const hgr = {};
+  hgrData.forEach(r => { hgr[r.hauptgruppe] = r.summe || 0; });
+
+  // Tilgung aus §2 ThürHhG (HGr 9 im Parser unvollständig)
+  const tilgung = jahr === "2026" ? SCHULDEN_REF.tilgung_2026 : SCHULDEN_REF.tilgung_2027;
+
+  const revenues = [
+    { name: "Steuern",              value: hgr["0"] || 0, color: "#1b5e20" },
+    { name: "Zuweisungen Bund/EU",  value: hgr["2"] || 0, color: "#1565c0" },
+    { name: "Kreditaufnahme",       value: hgr["3"] || 0, color: "#c62828" },
+    { name: "Verwaltungseinnahmen", value: hgr["1"] || 0, color: "#e65100" },
+  ].filter(r => r.value > 0).sort((a, b) => b.value - a.value);
+
+  const expenditures = [
+    { name: "Zuweisungen & Förderungen", value: hgr["6"] || 0,                         color: "#0d47a1" },
+    { name: "Personalausgaben",          value: hgr["4"] || 0,                         color: "#2e7d32" },
+    { name: "Investitionen & Bau",       value: (hgr["7"] || 0) + (hgr["8"] || 0),    color: "#f57f17" },
+    { name: "Sachausgaben & Zinsen",     value: hgr["5"] || 0,                         color: "#6a1b9a" },
+    { name: "Schuldentilgung",           value: tilgung,                               color: "#546e7a" },
+  ].filter(e => e.value > 0).sort((a, b) => b.value - a.value);
+
+  const totalR = revenues.reduce((s, r) => s + r.value, 0);
+  const totalE = expenditures.reduce((s, e) => s + e.value, 0);
+
+  const W      = Math.max(wrap.clientWidth || 700, 500);
+  const H      = 360;
+  const nodeW  = 14;
+  const gap    = 5;
+  const padV   = 24;
+  const lblW   = Math.min(Math.floor(W * 0.22), 145);
+  const usableH = H - 2 * padV;
+
+  // Nodes positionieren
+  const scaleR = (usableH - gap * (revenues.length    - 1)) / totalR;
+  const scaleE = (usableH - gap * (expenditures.length - 1)) / totalE;
+
+  const srcX = lblW;
+  const tgtX = W - lblW - nodeW;
+
+  let y = padV;
+  revenues.forEach(r => { r.h = Math.max(r.value * scaleR, 2); r.y = y; r.outY = y; y += r.h + gap; });
+  y = padV;
+  expenditures.forEach(e => { e.h = Math.max(e.value * scaleE, 2); e.y = y; e.inY = y; y += e.h + gap; });
+
+  // Links berechnen
+  const links = [];
+  const midX = (srcX + nodeW + tgtX) / 2;
+  revenues.forEach(r => {
+    expenditures.forEach(e => {
+      const val   = r.value * (e.value / totalE);
+      const srcH  = (val / r.value) * r.h;
+      const tgtH  = (val / e.value) * e.h;
+      links.push({ srcX: srcX + nodeW, srcY0: r.outY, srcY1: r.outY + srcH,
+                   tgtX, tgtY0: e.inY, tgtY1: e.inY + tgtH,
+                   color: r.color,
+                   tip: `${r.name} → ${e.name}: ${fmtEUR(val)}` });
+      r.outY += srcH;
+      e.inY  += tgtH;
+    });
+  });
+
+  // SVG aufbauen
+  const pathSVG = links.map(l => {
+    const p = `M${l.srcX},${l.srcY0}C${midX},${l.srcY0} ${midX},${l.tgtY0} ${l.tgtX},${l.tgtY0}` +
+              `L${l.tgtX},${l.tgtY1}C${midX},${l.tgtY1} ${midX},${l.srcY1} ${l.srcX},${l.srcY1}Z`;
+    return `<path d="${p}" fill="${l.color}" fill-opacity="0.28" stroke="none"><title>${l.tip}</title></path>`;
+  }).join("");
+
+  const fs = Math.max(Math.min(Math.floor(W / 65), 12), 9);
+
+  const revSVG = revenues.map(r => {
+    const cy = r.y + r.h / 2;
+    return `<rect x="${srcX}" y="${r.y}" width="${nodeW}" height="${r.h}" fill="${r.color}" rx="2"/>
+      <text x="${srcX - 5}" y="${cy - 5}" text-anchor="end" font-size="${fs}" fill="#333" font-weight="600">${r.name}</text>
+      <text x="${srcX - 5}" y="${cy + 7}" text-anchor="end" font-size="${fs - 1}" fill="#666">${fmtEUR(r.value)}</text>`;
+  }).join("");
+
+  const expSVG = expenditures.map(e => {
+    const cy = e.y + e.h / 2;
+    return `<rect x="${tgtX}" y="${e.y}" width="${nodeW}" height="${e.h}" fill="${e.color}" rx="2"/>
+      <text x="${tgtX + nodeW + 5}" y="${cy - 5}" font-size="${fs}" fill="#333" font-weight="600">${e.name}</text>
+      <text x="${tgtX + nodeW + 5}" y="${cy + 7}" font-size="${fs - 1}" fill="#666">${fmtEUR(e.value)}</text>`;
+  }).join("");
+
+  wrap.innerHTML = `
+    <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="overflow:visible;display:block">
+      ${pathSVG}${revSVG}${expSVG}
+      <text x="${srcX + nodeW + 8}" y="${padV - 10}" font-size="${fs - 1}" fill="#999">Mittelherkunft</text>
+      <text x="${tgtX - 8}" y="${padV - 10}" text-anchor="end" font-size="${fs - 1}" fill="#999">Mittelverwendung</text>
+    </svg>
+    <p style="font-size:.69rem;color:var(--gray-400);margin:.3rem 0 0;line-height:1.4">
+      Nichtaffektationsprinzip: Alle Einnahmen decken alle Ausgaben gemeinsam –
+      Linien zeigen proportionale Zuordnung, keine direkten Buchungsverbindungen.
+      Schuldentilgung aus §2 ThürHhG ergänzt (im Haushaltsplan-Parser nicht vollständig erfasst).
+    </p>`;
 }
 
 // ── EP-Detail unterhalb Treemap ───────────────────────────────────────────────
@@ -465,24 +612,28 @@ async function renderStellenBarChart() {
 
   // Klick → Stellen-Detail nach EP filtern (data-ep aus gesamtplan_referenz)
   container.querySelectorAll(".stellen-row[data-ep]").forEach(row => {
-    row.addEventListener("click", () => {
+    row.addEventListener("click", async () => {
       const ep = row.dataset.ep || "";
-      if (el("s-ep")) el("s-ep").value = ep;
-      if (el("s-typ")) el("s-typ").value = "";
-      runStellenExplorer().catch(() => {});
-      el("stellen-result")?.scrollIntoView({ behavior: "smooth" });
+      if (el("s-ep"))          el("s-ep").value = ep;
+      if (el("s-typ"))         el("s-typ").value = "";
+      if (el("s-besoldung"))   el("s-besoldung").value = "";
+      if (el("s-bezeichnung")) el("s-bezeichnung").value = "";
+      try { await runStellenExplorer(); } catch (_) {}
+      (el("stellen-bg-chart") || el("stellen-result"))?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
   });
 }
 
-// ── Verschuldungs-Modal ───────────────────────────────────────────────────────
-let _schuldenRendered = false;
+// ── Schulden & Zinsen – Tab ───────────────────────────────────────────────────
+let _schuldenTabLoaded = false;
 
-async function renderVerschuldungDetails() {
-  if (_schuldenRendered) return;
-  _schuldenRendered = true;
+async function renderSchuldenTab() {
+  if (_schuldenTabLoaded) return;
+  _schuldenTabLoaded = true;
 
-  // Zinsaufwendungen aus DB laden
+  const content = el("schulden-tab-content");
+  if (!content) return;
+
   const zinsenRows = await query(`
     SELECT titel, titel_name, ansatz_2026, ansatz_2027
     FROM haus.haushaltsstellen
@@ -493,85 +644,156 @@ async function renderVerschuldungDetails() {
   const zinsen26 = zinsenRows.reduce((s, r) => s + (r.ansatz_2026 || 0), 0);
   const zinsen27 = zinsenRows.reduce((s, r) => s + (r.ansatz_2027 || 0), 0);
 
-  // ── Kennzahlen-Kacheln ────────────────────────────────────────────────────
-  document.getElementById("schulden-kacheln").innerHTML = `
-    <div class="schulden-kachel">
-      <div class="sk-label">Nettoneuverschuldung 2026</div>
-      <div class="sk-value sk-rot">${fmtEURFull(SCHULDEN_REF.netto_2026)}</div>
-      <div class="sk-sub">§2(1) ThürHhG 2026/2027</div>
-    </div>
-    <div class="schulden-kachel">
-      <div class="sk-label">Nettoneuverschuldung 2027</div>
-      <div class="sk-value sk-rot">${fmtEURFull(SCHULDEN_REF.netto_2027)}</div>
-      <div class="sk-sub">§2(1) ThürHhG 2026/2027</div>
-    </div>
-    <div class="schulden-kachel">
-      <div class="sk-label">Zinsaufwendungen 2026</div>
-      <div class="sk-value">${fmtEURFull(zinsen26)}</div>
-      <div class="sk-sub">EP 17 Kap. 1706 · Titel 575xx</div>
-    </div>
-    <div class="schulden-kachel">
-      <div class="sk-label">Zinsaufwendungen 2027</div>
-      <div class="sk-value">${fmtEURFull(zinsen27)}</div>
-      <div class="sk-sub">EP 17 Kap. 1706 · Titel 575xx</div>
-    </div>
-  `;
+  const n26 = SCHULDEN_REF.netto_2026;
+  const n27 = SCHULDEN_REF.netto_2027;
 
   // ── Kreditfinanzierungsplan-Chart ─────────────────────────────────────────
   const kreditData = [
     { label: "Brutto-Aufnahme 2026", wert: SCHULDEN_REF.brutto_aufnahme_2026, typ: "aufnahme" },
     { label: "Tilgung 2026",         wert: SCHULDEN_REF.tilgung_2026,         typ: "tilgung"  },
-    { label: "Netto 2026",           wert: SCHULDEN_REF.netto_2026,           typ: "netto"    },
+    { label: "Netto 2026",           wert: n26,                               typ: "netto"    },
     { label: "Brutto-Aufnahme 2027", wert: SCHULDEN_REF.brutto_aufnahme_2027, typ: "aufnahme" },
     { label: "Tilgung 2027",         wert: SCHULDEN_REF.tilgung_2027,         typ: "tilgung"  },
-    { label: "Netto 2027",           wert: SCHULDEN_REF.netto_2027,           typ: "netto"    },
+    { label: "Netto 2027",           wert: n27,                               typ: "netto"    },
   ];
   const maxK = Math.max(...kreditData.map(d => d.wert));
-  const kreditColors = { aufnahme: "#c62828", tilgung: "#2e7d32", netto: "#e65100" };
+  const kColors = { aufnahme: "#c62828", tilgung: "#1b5e20", netto: "#e65100" };
 
-  document.getElementById("schulden-kredit-chart").innerHTML = `
-    <div style="padding:.5rem 0">
-      ${kreditData.map(d => `
-        <div style="display:flex;align-items:center;gap:.8rem;margin:.35rem 0;">
-          <div style="width:180px;font-size:.8rem;color:var(--gray-600);text-align:right;flex-shrink:0">${d.label}</div>
-          <div style="flex:1;background:var(--gray-100);border-radius:3px;height:22px;overflow:hidden;">
-            <div style="width:${(d.wert/maxK*100).toFixed(1)}%;background:${kreditColors[d.typ]};height:100%;border-radius:3px"></div>
-          </div>
-          <div style="width:140px;font-size:.8rem;font-variant-numeric:tabular-nums;color:var(--gray-800);text-align:right">${fmtEURFull(d.wert)}</div>
-        </div>`).join("")}
-      <p style="font-size:.72rem;color:var(--gray-400);margin-top:.5rem">
-        Quelle: §2 ThürHhG + Teil III Gesamtplan (Kreditfinanzierungsplan) · Beträge gerundet
-      </p>
-    </div>
-  `;
+  const kreditChart = kreditData.map(d => `
+    <div style="display:flex;align-items:center;gap:.8rem;margin:.35rem 0;">
+      <div style="width:180px;font-size:.8rem;color:var(--gray-600);text-align:right;flex-shrink:0">${d.label}</div>
+      <div style="flex:1;background:var(--gray-100);border-radius:3px;height:22px;overflow:hidden;">
+        <div style="width:${(d.wert/maxK*100).toFixed(1)}%;background:${kColors[d.typ]};height:100%;border-radius:3px"></div>
+      </div>
+      <div style="width:150px;font-size:.8rem;font-variant-numeric:tabular-nums;color:var(--gray-800);text-align:right">${fmtEURFull(d.wert)}</div>
+    </div>`).join("");
+
+  // ── Zinskosten-Sensitivitätsanalyse ──────────────────────────────────────
+  // Kumuliert n Jahre: n26*r*Jahre + n27*r*(Jahre-1)  [n27 wirkt ein Jahr kürzer]
+  const raten = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
+  const zinsTbody = raten.map(r => {
+    const rate   = r / 100;
+    const k26    = n26 * rate;
+    const k27    = n27 * rate;
+    const dauer  = (n26 + n27) * rate;
+    const kum10  = n26 * rate * 10 + n27 * rate * 9;
+    const kum20  = n26 * rate * 20 + n27 * rate * 19;
+    const highlight = r === 3.0 ? "style=\"background:#fff8e1;font-weight:600\"" : "";
+    return `<tr ${highlight}>
+      <td style="padding:.4rem .7rem">${r.toFixed(1).replace(".", ",")} %</td>
+      <td class="num" style="padding:.4rem .7rem">${fmtEUR(k26, 0)}</td>
+      <td class="num" style="padding:.4rem .7rem">${fmtEUR(k27, 0)}</td>
+      <td class="num" style="padding:.4rem .7rem;font-weight:600">${fmtEUR(dauer, 0)}</td>
+      <td class="num" style="padding:.4rem .7rem">${fmtEUR(kum10, 1)}</td>
+      <td class="num" style="padding:.4rem .7rem">${fmtEUR(kum20, 1)}</td>
+    </tr>`;
+  }).join("");
 
   // ── Zinsen-Tabelle ────────────────────────────────────────────────────────
-  if (zinsenRows.length) {
-    const tbody = zinsenRows.map(r => `
-      <tr>
-        <td>${r.titel}</td>
-        <td>${r.titel_name}</td>
-        <td class="num">${fmtEURFull(r.ansatz_2026)}</td>
-        <td class="num">${fmtEURFull(r.ansatz_2027)}</td>
-      </tr>`).join("");
+  const zinsTitel = zinsenRows.map(r => `
+    <tr>
+      <td style="padding:.35rem .6rem">${r.titel}</td>
+      <td style="padding:.35rem .6rem">${r.titel_name}</td>
+      <td class="num" style="padding:.35rem .6rem">${fmtEURFull(r.ansatz_2026)}</td>
+      <td class="num" style="padding:.35rem .6rem">${fmtEURFull(r.ansatz_2027)}</td>
+    </tr>`).join("");
 
-    document.getElementById("schulden-zinsen-table").innerHTML = `
-      <table style="width:100%;font-size:.83rem">
-        <thead><tr>
-          <th style="text-align:left;padding:.4rem .6rem;background:var(--gray-100)">Titel</th>
-          <th style="text-align:left;padding:.4rem .6rem;background:var(--gray-100)">Bezeichnung</th>
-          <th style="text-align:right;padding:.4rem .6rem;background:var(--gray-100)">Ansatz 2026</th>
-          <th style="text-align:right;padding:.4rem .6rem;background:var(--gray-100)">Ansatz 2027</th>
+  content.innerHTML = `
+    <!-- Kennzahlen -->
+    <div class="schulden-kacheln">
+      <div class="schulden-kachel">
+        <div class="sk-label">Nettoneuverschuldung 2026</div>
+        <div class="sk-value sk-rot">${fmtEURFull(n26)}</div>
+        <div class="sk-sub">§2(1) ThürHhG 2026/2027</div>
+      </div>
+      <div class="schulden-kachel">
+        <div class="sk-label">Nettoneuverschuldung 2027</div>
+        <div class="sk-value sk-rot">${fmtEURFull(n27)}</div>
+        <div class="sk-sub">§2(1) ThürHhG 2026/2027</div>
+      </div>
+      <div class="schulden-kachel">
+        <div class="sk-label">Gesamtneuverschuldung 2026+2027</div>
+        <div class="sk-value sk-rot">${fmtEUR(n26 + n27, 2)}</div>
+        <div class="sk-sub">Doppelhaushalt gesamt</div>
+      </div>
+      <div class="schulden-kachel">
+        <div class="sk-label">Zinsaufwendungen 2026</div>
+        <div class="sk-value">${fmtEURFull(zinsen26)}</div>
+        <div class="sk-sub">EP 17 Kap. 1706 · Titel 575xx</div>
+      </div>
+      <div class="schulden-kachel">
+        <div class="sk-label">Zinsaufwendungen 2027</div>
+        <div class="sk-value">${fmtEURFull(zinsen27)}</div>
+        <div class="sk-sub">EP 17 Kap. 1706 · Titel 575xx</div>
+      </div>
+    </div>
+
+    <!-- Kreditfinanzierungsplan -->
+    <h4 class="modal-section-title" style="margin-top:1.5rem">Kreditfinanzierungsplan 2026 / 2027</h4>
+    <div style="padding:.4rem 0 1rem">
+      ${kreditChart}
+      <p style="font-size:.72rem;color:var(--gray-400);margin-top:.5rem">
+        <span style="color:${kColors.aufnahme}">■</span> Brutto-Aufnahme &nbsp;
+        <span style="color:${kColors.tilgung}">■</span> Tilgung &nbsp;
+        <span style="color:${kColors.netto}">■</span> Netto &nbsp;·&nbsp;
+        Quelle: §2 ThürHhG + Teil III Gesamtplan
+      </p>
+    </div>
+
+    <!-- Zinskosten-Sensitivitätsanalyse -->
+    <h4 class="modal-section-title">Zinskosten der Neuverschuldung – Sensitivitätsanalyse</h4>
+    <p style="font-size:.84rem;color:var(--gray-600);margin:.4rem 0 .8rem;line-height:1.5">
+      Thüringen nimmt im Doppelhaushalt netto <strong>${fmtEURFull(n26 + n27)}</strong> neu auf.
+      Die Tabelle zeigt die dauerhaften Folgekosten bei verschiedenen Zinssätzen –
+      gleichzeitig entspricht dies der <strong>jährlichen Zinsersparnis bei Nullverschuldung</strong>.
+      Hervorgehoben (3,0 %) entspricht etwa dem aktuellen Niveau für Bundesländer-Anleihen.
+    </p>
+    <div style="overflow-x:auto;margin-bottom:1.5rem">
+      <table style="width:100%;font-size:.83rem;border-collapse:collapse">
+        <thead>
+          <tr style="background:var(--gray-100)">
+            <th style="padding:.4rem .7rem;text-align:left">Zinssatz</th>
+            <th style="padding:.4rem .7rem;text-align:right">Jährl. Kosten<br>2026-Kredit</th>
+            <th style="padding:.4rem .7rem;text-align:right">Jährl. Kosten<br>2027-Kredit</th>
+            <th style="padding:.4rem .7rem;text-align:right;background:#fff3e0">Dauerlast<br>ab 2028 / Jahr</th>
+            <th style="padding:.4rem .7rem;text-align:right">Kumuliert<br>10 Jahre</th>
+            <th style="padding:.4rem .7rem;text-align:right">Kumuliert<br>20 Jahre</th>
+          </tr>
+        </thead>
+        <tbody>${zinsTbody}</tbody>
+      </table>
+      <p style="font-size:.71rem;color:var(--gray-400);margin-top:.4rem">
+        Lineare Berechnung ohne Zinseszins · Annahme: konstante Zinsbindung ·
+        Kumuliert = (2026-Kredit × Rate × n) + (2027-Kredit × Rate × n−1)
+      </p>
+    </div>
+
+    <!-- Zinsaufwendungen-Tabelle -->
+    <h4 class="modal-section-title">Zinsaufwendungen im Haushalt (EP 17 · Kap. 1706)</h4>
+    ${zinsenRows.length ? `
+      <table style="width:100%;font-size:.83rem;border-collapse:collapse">
+        <thead><tr style="background:var(--gray-100)">
+          <th style="text-align:left;padding:.4rem .6rem">Titel</th>
+          <th style="text-align:left;padding:.4rem .6rem">Bezeichnung</th>
+          <th style="text-align:right;padding:.4rem .6rem">Ansatz 2026</th>
+          <th style="text-align:right;padding:.4rem .6rem">Ansatz 2027</th>
         </tr></thead>
-        <tbody>${tbody}</tbody>
+        <tbody>${zinsTitel}</tbody>
         <tfoot><tr style="font-weight:700;background:var(--gray-100)">
           <td colspan="2" style="padding:.4rem .6rem">Gesamt Zinsaufwendungen</td>
           <td class="num" style="padding:.4rem .6rem">${fmtEURFull(zinsen26)}</td>
           <td class="num" style="padding:.4rem .6rem">${fmtEURFull(zinsen27)}</td>
         </tr></tfoot>
       </table>
-    `;
-  }
+    ` : `<p style="color:var(--gray-400)">Keine Zinsdaten verfügbar.</p>`}
+
+    <p class="gp-hinweis" style="margin-top:1.2rem">
+      Quellen: §1 und §2 Thüringer Haushaltsgesetz 2026/2027 · Kreditfinanzierungsplan (Teil III Gesamtplan) ·
+      Zinsaufwendungen: Haushaltsstellen EP 17 Kapitel 1706 (Titel 575xx) ·
+      Historischer Schuldenstand: <a href="https://finanzen.thueringen.de" target="_blank">Thüringer Landesschuldenbericht</a>
+      (nicht im Datensatz enthalten)
+    </p>
+  `;
 }
 
 // ── Tab-Switching ─────────────────────────────────────────────────────────────
@@ -582,17 +804,19 @@ function switchTab(name) {
   document.querySelectorAll(".tab").forEach(t =>
     t.classList.toggle("active", t.dataset.tab === name)
   );
-  ["haushalt", "stellen", "struktur", "gesamtplan"].forEach(t => {
+  ["haushalt", "stellen", "struktur", "gesamtplan", "schulden"].forEach(t => {
     el(`tab-${t}`)?.classList.toggle("hidden", name !== t);
   });
 
   if (name === "gesamtplan") renderGesamtplanTab();
+  if (name === "schulden")   renderSchuldenTab();
 
-  // Stellen: Balkendiagramm + Explorer beim ersten Öffnen laden
+  // Stellen: Balkendiagramm zuerst, dann Explorer (sequentiell – kein paralleler DuckDB-Konflikt)
   if (name === "stellen" && !_stellenTabLoaded) {
     _stellenTabLoaded = true;
-    renderStellenBarChart().catch(() => {});
-    runStellenExplorer().catch(() => {});
+    renderStellenBarChart()
+      .then(() => runStellenExplorer())
+      .catch(() => {});
   }
 
   // Struktur: Treemap beim ersten Öffnen rendern
@@ -736,9 +960,9 @@ async function renderGesamtplanTab() {
   container.innerHTML = html;
 }
 
-async function openSchuldenModal() {
-  document.getElementById("schulden-modal").classList.remove("hidden");
-  await renderVerschuldungDetails();
+function openSchuldenModal() {
+  switchTab("schulden");
+  el("tab-schulden")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function fmtAbw(ist, soll) {
@@ -762,28 +986,191 @@ async function runHaushaltExplorer(overrides = {}) {
 
   const where = cond.length ? "WHERE " + cond.join(" AND ") : "";
   const sql = `
-    SELECT e.ministerium, e.kapitel, e.kapitel_name,
+    SELECT e.kapitel, e.kapitel_name,
            e.titel, e.titel_name, e.hauptgruppe_name,
            e.${jahr} AS betrag
     FROM haus.haushaltsstellen e
     ${where}
-    ORDER BY betrag DESC NULLS LAST
-    LIMIT 200
+    ORDER BY e.kapitel, betrag DESC NULLS LAST
+    LIMIT 500
   `;
 
   const rows = await query(sql);
-  renderTable(rows, document.getElementById("explorer-result"), {
-    columns: [
-      { key: "ministerium",      label: "Ministerium" },
-      { key: "kapitel",          label: "Kap." },
-      { key: "titel",            label: "Titel" },
-      { key: "titel_name",       label: "Bezeichnung" },
-      { key: "hauptgruppe_name", label: "Art" },
-      { key: "betrag",           label: "Betrag", num: true, format: fmtEURFull },
-    ],
-    sumCol: "betrag",
-    emptyText: "Keine Treffer – Filter anpassen.",
+  renderHaushaltGrouped(rows, document.getElementById("explorer-result"));
+}
+
+// ── Haushalt-Explorer – dreistufige Ansicht: Kapitel → Art → Titel ───────────
+function renderHaushaltGrouped(rows, container) {
+  if (!rows.length) {
+    container.innerHTML = `<p style="padding:1.2rem;color:var(--gray-400)">Keine Treffer – Filter anpassen.</p>`;
+    return;
+  }
+
+  // Hierarchie aufbauen: Kapitel → Ausgabenart (hauptgruppe_name) → Titel
+  const kapMap = new Map();
+  rows.forEach(r => {
+    if (!kapMap.has(r.kapitel)) {
+      kapMap.set(r.kapitel, { name: r.kapitel_name || r.kapitel, arts: new Map(), sum: 0 });
+    }
+    const kap = kapMap.get(r.kapitel);
+    kap.sum += r.betrag || 0;
+
+    const artKey = r.hauptgruppe_name || "Sonstige";
+    if (!kap.arts.has(artKey)) kap.arts.set(artKey, { titelRows: [], sum: 0 });
+    const art = kap.arts.get(artKey);
+    art.titelRows.push(r);
+    art.sum += r.betrag || 0;
   });
+
+  const kaps    = [...kapMap.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const total   = rows.reduce((s, r) => s + (r.betrag || 0), 0);
+  const limited = rows.length === 500;
+
+  const artIcon = n => {
+    if (!n) return "📋";
+    const l = n.toLowerCase();
+    if (l.includes("personal"))                        return "👥";
+    if (l.includes("sächlich") || l.includes("sach")) return "📦";
+    if (l.includes("zuweis") || l.includes("zuschuss"))return "🤝";
+    if (l.includes("bau"))                             return "🏗️";
+    if (l.includes("invest"))                          return "📈";
+    if (l.includes("schulden") || l.includes("zins")) return "💳";
+    if (l.includes("steuer"))                          return "🏦";
+    return "📋";
+  };
+
+  let html = `
+    <div style="display:flex;justify-content:space-between;align-items:center;
+                margin-bottom:.6rem;flex-wrap:wrap;gap:.4rem">
+      <span style="font-size:.78rem;color:var(--gray-500)">
+        ${rows.length} Titel · ${kaps.length} Kapitel${limited ? " · <em>max. 500 angezeigt</em>" : ""}
+      </span>
+      <button id="h-expand-all" class="btn-ghost" style="font-size:.74rem;padding:.25rem .6rem">▶ Alle aufklappen</button>
+    </div>
+    <table style="width:100%;border-collapse:collapse">
+      <thead>
+        <tr style="background:var(--gray-100);font-size:.78rem">
+          <th style="width:22px"></th>
+          <th style="width:22px"></th>
+          <th style="padding:.4rem .5rem;text-align:left">Kapitel / Art / Titel</th>
+          <th style="padding:.4rem .5rem;text-align:left">Bezeichnung</th>
+          <th style="padding:.4rem .5rem;text-align:right">Betrag</th>
+        </tr>
+      </thead>`;
+
+  kaps.forEach(([kap, kg], ki) => {
+    const kid  = `k${ki}`;
+    const arts = [...kg.arts.entries()].sort(([, a], [, b]) => b.sum - a.sum);
+    const nTitel = arts.reduce((s, [, a]) => s + a.titelRows.length, 0);
+
+    // ── Ebene 1: Kapitel-Header ──────────────────────────────────────────────
+    html += `
+      <tbody>
+        <tr class="hkap-hdr" data-kid="${kid}"
+            style="cursor:pointer;background:var(--gray-50);border-top:2px solid var(--gray-200)">
+          <td style="padding:.45rem .3rem;text-align:center">
+            <span class="hkap-arr" style="font-size:.7rem;display:inline-block;transition:transform .18s">▶</span>
+          </td>
+          <td></td>
+          <td style="padding:.45rem .5rem"><span class="kap-badge">${kap}</span></td>
+          <td style="padding:.45rem .5rem;font-weight:600;color:var(--gray-800)">
+            ${kg.name}
+            <span style="font-weight:400;font-size:.73rem;color:var(--gray-400);margin-left:.4rem">${arts.length} Arten · ${nTitel} Titel</span>
+          </td>
+          <td style="padding:.45rem .6rem;text-align:right;font-weight:600">${fmtEURFull(kg.sum)}</td>
+        </tr>`;
+
+    arts.forEach(([artName, ag], ai) => {
+      const aid = `${kid}a${ai}`;
+
+      // ── Ebene 2: Art-Header (anfangs verborgen) ──────────────────────────
+      html += `
+        <tr class="hart-hdr" data-kid="${kid}" data-aid="${aid}"
+            style="display:none;cursor:pointer;background:#f5f7f5">
+          <td style="padding:.35rem .3rem;border-bottom:1px solid var(--gray-100)"></td>
+          <td style="padding:.35rem .3rem;text-align:center;border-bottom:1px solid var(--gray-100)">
+            <span class="hart-arr" style="font-size:.65rem;display:inline-block;transition:transform .18s;color:var(--gray-500)">▶</span>
+          </td>
+          <td style="padding:.35rem .5rem;border-bottom:1px solid var(--gray-100);font-size:.82rem;color:var(--gray-700)">
+            ${artIcon(artName)} ${artName}
+          </td>
+          <td style="padding:.35rem .5rem;border-bottom:1px solid var(--gray-100);font-size:.73rem;color:var(--gray-400)">${ag.titelRows.length} Titel</td>
+          <td style="padding:.35rem .6rem;border-bottom:1px solid var(--gray-100);text-align:right;font-size:.82rem;font-weight:600;color:var(--gray-700)">${fmtEURFull(ag.sum)}</td>
+        </tr>`;
+
+      // ── Ebene 3: Titel-Zeilen (anfangs verborgen) ────────────────────────
+      ag.titelRows.forEach(r => {
+        html += `
+          <tr class="htitel-row" data-kid="${kid}" data-aid="${aid}" style="display:none">
+            <td style="border-bottom:1px solid var(--gray-100)"></td>
+            <td style="border-bottom:1px solid var(--gray-100)"></td>
+            <td style="padding:.28rem .5rem .28rem 1.4rem;border-bottom:1px solid var(--gray-100)">
+              <span style="font-size:.7rem;background:var(--gray-100);color:var(--gray-600);
+                           border-radius:3px;padding:.1rem .35rem;font-family:monospace">${r.titel || "–"}</span>
+            </td>
+            <td style="padding:.28rem .5rem;border-bottom:1px solid var(--gray-100);font-size:.81rem">${r.titel_name || "–"}</td>
+            <td style="padding:.28rem .6rem;border-bottom:1px solid var(--gray-100);text-align:right;
+                       font-size:.81rem;font-variant-numeric:tabular-nums">${fmtEURFull(r.betrag)}</td>
+          </tr>`;
+      });
+    });
+
+    html += `</tbody>`;
+  });
+
+  html += `
+    <tfoot><tr class="tfoot-row">
+      <td colspan="4" style="padding:.5rem .6rem">Gesamt (${rows.length} Titel · ${kaps.length} Kapitel)</td>
+      <td style="padding:.5rem .6rem;text-align:right;font-weight:700">${fmtEURFull(total)}</td>
+    </tr></tfoot>
+    </table>`;
+
+  container.innerHTML = html;
+
+  // ── Event-Handler ──────────────────────────────────────────────────────────
+
+  // Ebene 1: Kapitel-Klick → Art-Header zeigen/verbergen
+  container.querySelectorAll(".hkap-hdr").forEach(hdr => {
+    hdr.addEventListener("click", () => {
+      const kid  = hdr.dataset.kid;
+      const arts = container.querySelectorAll(`.hart-hdr[data-kid="${kid}"]`);
+      const arr  = hdr.querySelector(".hkap-arr");
+      const open = arts[0]?.style.display !== "none";
+      arts.forEach(a => { a.style.display = open ? "none" : ""; });
+      if (open) {
+        container.querySelectorAll(`.htitel-row[data-kid="${kid}"]`).forEach(r => { r.style.display = "none"; });
+        container.querySelectorAll(`.hart-hdr[data-kid="${kid}"] .hart-arr`).forEach(a => { a.style.transform = ""; });
+      }
+      if (arr) arr.style.transform = open ? "" : "rotate(90deg)";
+    });
+  });
+
+  // Ebene 2: Art-Klick → Titel-Zeilen zeigen/verbergen
+  container.querySelectorAll(".hart-hdr").forEach(hdr => {
+    hdr.addEventListener("click", e => {
+      e.stopPropagation();
+      const aid   = hdr.dataset.aid;
+      const titel = container.querySelectorAll(`.htitel-row[data-aid="${aid}"]`);
+      const arr   = hdr.querySelector(".hart-arr");
+      const open  = titel[0]?.style.display !== "none";
+      titel.forEach(r => { r.style.display = open ? "none" : ""; });
+      if (arr) arr.style.transform = open ? "" : "rotate(90deg)";
+    });
+  });
+
+  // Alle aufklappen / einklappen
+  const expandBtn = container.querySelector("#h-expand-all");
+  if (expandBtn) {
+    let allOpen = false;
+    expandBtn.addEventListener("click", () => {
+      allOpen = !allOpen;
+      container.querySelectorAll(".hart-hdr").forEach(r  => { r.style.display = allOpen ? "" : "none"; });
+      container.querySelectorAll(".htitel-row").forEach(r => { r.style.display = allOpen ? "" : "none"; });
+      container.querySelectorAll(".hkap-arr").forEach(a  => { a.style.transform = allOpen ? "rotate(90deg)" : ""; });
+      container.querySelectorAll(".hart-arr").forEach(a  => { a.style.transform = allOpen ? "rotate(90deg)" : ""; });
+      expandBtn.textContent = allOpen ? "▼ Alle einklappen" : "▶ Alle aufklappen";
+    });
+  }
 }
 
 // ── Stellenplan-Explorer ──────────────────────────────────────────────────────
@@ -793,6 +1180,11 @@ async function runStellenExplorer() {
   const besoldung = (el("s-besoldung")?.value || "").trim();
   const bez       = (el("s-bezeichnung")?.value || "").trim();
 
+  const container = document.getElementById("stellen-result");
+  container.innerHTML = `<p style="padding:1.2rem;color:var(--gray-400)">Lade …</p>`;
+  const chartContainer = el("stellen-bg-chart");
+  if (chartContainer) chartContainer.innerHTML = "";
+
   const cond = [];
   if (ep)        cond.push(`s.einzelplan = '${esc(ep)}'`);
   if (typ)       cond.push(`s.typ = '${esc(typ)}'`);
@@ -800,28 +1192,41 @@ async function runStellenExplorer() {
   if (bez)       cond.push(`LOWER(s.bezeichnung) LIKE LOWER('%${esc(bez)}%')`);
 
   const where = cond.length ? "WHERE " + cond.join(" AND ") : "";
+  // CAST zu INTEGER verhindert BigInt-Typ aus DuckDB → kein JS-Arithmetik-Fehler
   const sql = `
     SELECT s.einzelplan, s.kapitel, s.besoldung, s.laufbahn, s.bezeichnung, s.typ,
-           s.stellen_2025, s.stellen_2026, s.stellen_2027,
-           s.kw_stellen, s.kw_ab_jahr
+           CAST(COALESCE(s.stellen_2025, 0) AS INTEGER) AS stellen_2025,
+           CAST(COALESCE(s.stellen_2026, 0) AS INTEGER) AS stellen_2026,
+           CAST(COALESCE(s.stellen_2027, 0) AS INTEGER) AS stellen_2027,
+           CAST(s.kw_stellen AS INTEGER) AS kw_stellen,
+           CAST(s.kw_ab_jahr AS INTEGER) AS kw_ab_jahr
     FROM haus.stellenplan s
     ${where}
-    ORDER BY s.einzelplan, s.typ, s.besoldung DESC, s.stellen_2026 DESC
+    ORDER BY s.einzelplan, s.typ, s.besoldung DESC NULLS LAST, s.stellen_2026 DESC NULLS LAST
     LIMIT 400
   `;
 
-  const rows = await query(sql);
-  const container = document.getElementById("stellen-result");
-
-  if (!rows.length) {
-    container.innerHTML = `<p style="padding:1.2rem;color:var(--gray-400)">Keine Treffer – Filter anpassen.</p>`;
+  let rows;
+  try {
+    rows = await query(sql);
+  } catch (e) {
+    console.error("Stellenplan-Query fehlgeschlagen:", e, sql);
+    container.innerHTML = `<p style="padding:1.2rem;color:var(--gray-400)">Fehler beim Laden der Stellenplandaten – bitte Seite neu laden.</p>`;
     return;
   }
 
-  // Summen berechnen
-  const sum25 = rows.reduce((s, r) => s + (r.stellen_2025 || 0), 0);
-  const sum26 = rows.reduce((s, r) => s + (r.stellen_2026 || 0), 0);
-  const sum27 = rows.reduce((s, r) => s + (r.stellen_2027 || 0), 0);
+  if (!rows.length) {
+    const hinweis = ep
+      ? `Keine Stellenplan-Einträge für EP ${ep} gefunden.`
+      : "Keine Treffer – Filter anpassen.";
+    container.innerHTML = `<p style="padding:1.2rem;color:var(--gray-400)">${hinweis}</p>`;
+    return;
+  }
+
+  // Summen berechnen (Number() schützt gegen BigInt-Reste aus DuckDB)
+  const sum25 = rows.reduce((s, r) => s + (Number(r.stellen_2025) || 0), 0);
+  const sum26 = rows.reduce((s, r) => s + (Number(r.stellen_2026) || 0), 0);
+  const sum27 = rows.reduce((s, r) => s + (Number(r.stellen_2027) || 0), 0);
 
   const laufbahnLabel = { hD: "Höherer Dienst", gD: "Gehobener Dienst", mD: "Mittlerer Dienst" };
 
@@ -833,9 +1238,9 @@ async function runStellenExplorer() {
       <td><span class="bes-badge ${r.typ === 'Beamter' ? 'badge-beamter' : 'badge-tarif'}">${r.besoldung || "–"}</span></td>
       <td class="small-text">${r.laufbahn || r.typ || ""}</td>
       <td>${r.bezeichnung || "–"}${kw}</td>
-      <td class="num">${fmtN(r.stellen_2025)}</td>
-      <td class="num stellen-2026">${fmtN(r.stellen_2026)}</td>
-      <td class="num">${fmtN(r.stellen_2027)}</td>
+      <td class="num">${fmtN(Number(r.stellen_2025))}</td>
+      <td class="num stellen-2026">${fmtN(Number(r.stellen_2026))}</td>
+      <td class="num">${fmtN(Number(r.stellen_2027))}</td>
     </tr>`;
   }).join("");
 
@@ -855,6 +1260,72 @@ async function runStellenExplorer() {
       </tr></tfoot>
     </table>
   `;
+
+  renderBesoldungChart(rows);
+}
+
+// ── Besoldungsgruppen-Balkendiagramm ──────────────────────────────────────────
+function renderBesoldungChart(rows) {
+  // div dynamisch erzeugen falls HTML-Cache noch die alte Version liefert
+  let container = el("stellen-bg-chart");
+  if (!container) {
+    container = document.createElement("div");
+    container.id = "stellen-bg-chart";
+    const resultDiv = el("stellen-result");
+    if (resultDiv) resultDiv.before(container);
+    else return;
+  }
+
+  if (!rows.length) { container.innerHTML = ""; return; }
+
+  // Aggregiere stellen_2026 je Besoldungsgruppe + merke Typ (Beamter/Tarif)
+  const agg = {};
+  rows.forEach(r => {
+    const bg = r.besoldung || "–";
+    if (!agg[bg]) agg[bg] = { stellen: 0, typ: r.typ };
+    agg[bg].stellen += Number(r.stellen_2026) || 0;
+  });
+
+  // Sortierung: Buchstabe alphabetisch, dann Zahl aufsteigend, Suffix (a/b) alphabetisch
+  const sortBG = (a, b) => {
+    const p = s => { const m = s.match(/^([A-Za-z]+)(\d+)([a-z]*)$/); return m ? [m[1], +m[2], m[3]] : [s, 0, ""]; };
+    const [la, na, sa] = p(a); const [lb, nb, sb] = p(b);
+    return la !== lb ? la.localeCompare(lb) : na !== nb ? na - nb : sa.localeCompare(sb);
+  };
+
+  const sorted = Object.entries(agg).sort(([a], [b]) => sortBG(a, b));
+  const maxVal = Math.max(...sorted.map(([, v]) => v.stellen), 1);
+  const barH   = 140; // px Balkenhöhe
+
+  const bars = sorted.map(([bg, { stellen, typ }]) => {
+    const hPct  = Math.max((stellen / maxVal) * barH, 2).toFixed(0);
+    const color = typ === "Beamter" ? "#1b5e20" : "#1565c0";
+    return `
+      <div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:26px;max-width:52px">
+        <div style="font-size:.62rem;color:var(--gray-600);margin-bottom:2px;line-height:1">${stellen}</div>
+        <div style="width:100%;height:${barH}px;display:flex;align-items:flex-end">
+          <div style="width:100%;height:${hPct}px;background:${color};border-radius:2px 2px 0 0"
+               title="${bg}: ${fmtN(stellen)} Stellen 2026"></div>
+        </div>
+        <div style="font-size:.62rem;color:var(--gray-700);margin-top:3px;writing-mode:vertical-rl;
+                    transform:rotate(180deg);white-space:nowrap;max-height:48px;overflow:hidden">${bg}</div>
+      </div>`;
+  }).join("");
+
+  container.innerHTML = `
+    <div style="margin:.8rem 0 .4rem">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.4rem">
+        <span style="font-size:.78rem;font-weight:600;color:var(--gray-700)">Stellen 2026 je Besoldungs-/Entgeltgruppe</span>
+        <span style="font-size:.72rem;color:var(--gray-500)">
+          <span style="display:inline-block;width:9px;height:9px;background:#1b5e20;border-radius:2px;margin-right:3px;vertical-align:middle"></span>Beamte
+          <span style="display:inline-block;width:9px;height:9px;background:#1565c0;border-radius:2px;margin:0 3px 0 8px;vertical-align:middle"></span>Tarif
+        </span>
+      </div>
+      <div style="display:flex;align-items:flex-end;gap:4px;overflow-x:auto;
+                  padding-bottom:2px;border-bottom:2px solid var(--gray-200)">
+        ${bars}
+      </div>
+    </div>`;
 }
 
 // ── Tabelle rendern (generisch) ───────────────────────────────────────────────
@@ -1024,13 +1495,7 @@ function initUI() {
     el("treemap-ep-detail")?.classList.add("hidden")
   );
 
-  // Schulden-Modal schließen (× und Backdrop)
-  el("schulden-close")?.addEventListener("click", () =>
-    el("schulden-modal")?.classList.add("hidden")
-  );
-  el("schulden-modal")?.addEventListener("click", function(e) {
-    if (e.target === this) this.classList.add("hidden");
-  });
+  // Schulden-Tab: Kachel-Klick → Tab öffnen (Modal wurde durch Tab ersetzt)
 
   // Haushalt-Explorer Filter
   el("filter-btn")?.addEventListener("click", () => runHaushaltExplorer());
@@ -1040,7 +1505,10 @@ function initUI() {
   el("f-search")?.addEventListener("keydown", e => { if (e.key === "Enter") runHaushaltExplorer(); });
 
   // Stellen-Explorer Filter
-  el("stellen-btn")?.addEventListener("click",   () => runStellenExplorer());
+  el("stellen-btn")?.addEventListener("click", async () => {
+    await runStellenExplorer().catch(() => {});
+    el("stellen-result")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
   el("s-ep")?.addEventListener("change",         () => runStellenExplorer());
   el("s-typ")?.addEventListener("change",        () => runStellenExplorer());
   el("s-besoldung")?.addEventListener("keydown",   e => { if (e.key === "Enter") runStellenExplorer(); });
